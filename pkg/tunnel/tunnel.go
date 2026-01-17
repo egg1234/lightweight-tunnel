@@ -1556,6 +1556,7 @@ func isLikelyFECShardPacket(packet []byte) bool {
 	if shardDataLen <= 0 {
 		return false
 	}
+	// dataLen should fit within the total capacity of data shards; otherwise the header is likely invalid.
 	if dataLen > shardDataLen*dataShards {
 		return false
 	}
