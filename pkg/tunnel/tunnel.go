@@ -69,8 +69,9 @@ const (
 
 	// FEC constants
 	FECGroupTimeout       = 100 * time.Millisecond // Max time to wait for completing a FEC group
-	FECShardHeaderSize    = 9                      // 1 byte flags + 4 bytes groupID + 2 bytes shardIndex + 2 bytes totalShards
+	FECShardHeaderSize    = 11                     // 1 byte flags + 4 bytes groupID + 2 bytes shardIndex + 2 bytes totalShards + 2 bytes dataLen
 	FECGroupExpiryTimeout = 5 * time.Second        // Timeout for incomplete FEC groups
+	maxFECDataLen         = int(^uint16(0))
 )
 
 // enqueueWithTimeout attempts to enqueue a packet, waiting briefly for capacity.
@@ -156,6 +157,7 @@ type fecGroup struct {
 	dataShards    int      // Number of data shards
 	parityShards  int      // Number of parity shards
 	totalShards   int      // Total shards (data + parity)
+	originalLen   int      // Original encrypted payload length
 	createdAt     time.Time // When this group was created
 }
 
@@ -1434,6 +1436,10 @@ func (t *Tunnel) sendPacketWithFEC(packet []byte) error {
 		return fmt.Errorf("encryption error: %v", err)
 	}
 
+	if len(encryptedPacket) > maxFECDataLen {
+		return fmt.Errorf("encrypted packet too large for FEC header: %d > %d", len(encryptedPacket), maxFECDataLen)
+	}
+
 	// Encode with FEC
 	shards, err := t.fec.Encode(encryptedPacket)
 	if err != nil {
@@ -1451,7 +1457,7 @@ func (t *Tunnel) sendPacketWithFEC(packet []byte) error {
 
 	// Send each shard
 	for i, shard := range shards {
-		if err := t.sendFECShard(groupID, uint16(i), uint16(totalShards), uint8(dataShards), uint8(parityShards), shard); err != nil {
+		if err := t.sendFECShard(groupID, uint16(i), uint16(totalShards), uint16(len(encryptedPacket)), uint8(dataShards), uint8(parityShards), shard); err != nil {
 			log.Printf("Failed to send FEC shard %d/%d: %v", i, totalShards, err)
 			// Continue sending other shards even if one fails
 		}
@@ -1461,12 +1467,12 @@ func (t *Tunnel) sendPacketWithFEC(packet []byte) error {
 }
 
 // sendFECShard sends a single FEC shard
-func (t *Tunnel) sendFECShard(groupID uint32, shardIndex, totalShards uint16, dataShards, parityShards uint8, data []byte) error {
-	// Build FEC shard packet: [PacketType(1)] [flags(1)] [groupID(4)] [shardIndex(2)] [totalShards(2)] [data...]
+func (t *Tunnel) sendFECShard(groupID uint32, shardIndex, totalShards, dataLen uint16, dataShards, parityShards uint8, data []byte) error {
+	// Build FEC shard packet: [PacketType(1)] [flags(1)] [groupID(4)] [shardIndex(2)] [totalShards(2)] [dataLen(2)] [data...]
 	// flags byte contains: [dataShards(4 bits)][parityShards(4 bits)]
 	flags := (dataShards << 4) | (parityShards & 0x0F)
 	
-	shardPacket := make([]byte, 1+1+4+2+2+len(data))
+	shardPacket := make([]byte, 1+FECShardHeaderSize+len(data))
 	shardPacket[0] = PacketTypeFECShard
 	shardPacket[1] = flags
 	shardPacket[2] = byte(groupID >> 24)
@@ -1477,7 +1483,9 @@ func (t *Tunnel) sendFECShard(groupID uint32, shardIndex, totalShards uint16, da
 	shardPacket[7] = byte(shardIndex)
 	shardPacket[8] = byte(totalShards >> 8)
 	shardPacket[9] = byte(totalShards)
-	copy(shardPacket[10:], data)
+	shardPacket[10] = byte(dataLen >> 8)
+	shardPacket[11] = byte(dataLen)
+	copy(shardPacket[12:], data)
 
 	// Note: The shard data is already encrypted (from encryptedPacket in sendPacketWithFEC).
 	// The shard headers (PacketType, flags, groupID, indices) are sent unencrypted for reassembly.
@@ -1510,8 +1518,8 @@ func (t *Tunnel) sendPacketDirect(packet []byte) error {
 
 // handleFECShard processes an incoming FEC shard and attempts reconstruction
 func (t *Tunnel) handleFECShard(payload []byte) {
-	// Parse FEC shard header: [flags(1)] [groupID(4)] [shardIndex(2)] [totalShards(2)] [data...]
-	if len(payload) < 9 {
+	// Parse FEC shard header: [flags(1)@0] [groupID(4)@1-4] [shardIndex(2)@5-6] [totalShards(2)@7-8] [dataLen(2)@9-10] [data@11...]
+	if len(payload) < FECShardHeaderSize {
 		log.Printf("Invalid FEC shard: too short")
 		return
 	}
@@ -1523,10 +1531,16 @@ func (t *Tunnel) handleFECShard(payload []byte) {
 	groupID := uint32(payload[1])<<24 | uint32(payload[2])<<16 | uint32(payload[3])<<8 | uint32(payload[4])
 	shardIndex := uint16(payload[5])<<8 | uint16(payload[6])
 	totalShards := uint16(payload[7])<<8 | uint16(payload[8])
-	shardData := payload[9:]
+	dataLen := uint16(payload[9])<<8 | uint16(payload[10])
+	shardData := payload[11:]
 
 	if int(totalShards) != dataShards+parityShards {
 		log.Printf("Invalid FEC shard: totalShards mismatch")
+		return
+	}
+
+	if dataLen == 0 {
+		log.Printf("Invalid FEC shard: empty data length")
 		return
 	}
 
@@ -1536,6 +1550,9 @@ func (t *Tunnel) handleFECShard(payload []byte) {
 	t.fecStatsMux.Unlock()
 
 	// Get or create FEC group
+	mismatch := false
+	shouldReconstruct := false
+	originalLen := 0
 	t.fecRecvGroupsMux.Lock()
 	group, exists := t.fecRecvGroups[groupID]
 	if !exists {
@@ -1547,6 +1564,7 @@ func (t *Tunnel) handleFECShard(payload []byte) {
 			dataShards:    dataShards,
 			parityShards:  parityShards,
 			totalShards:   int(totalShards),
+			originalLen:   int(dataLen),
 			createdAt:     time.Now(),
 		}
 		t.fecRecvGroups[groupID] = group
@@ -1556,10 +1574,21 @@ func (t *Tunnel) handleFECShard(payload []byte) {
 		t.fecStats.groupsReceived++
 		t.fecStatsMux.Unlock()
 	}
-	t.fecRecvGroupsMux.Unlock()
+	if group.originalLen == 0 {
+		group.originalLen = int(dataLen)
+	} else if group.originalLen != int(dataLen) {
+		delete(t.fecRecvGroups, groupID)
+		mismatch = true
+	}
+	if mismatch {
+		t.fecRecvGroupsMux.Unlock()
+		log.Printf("Invalid FEC shard: data length mismatch for group %d", groupID)
+		return
+	}
 
 	// Add shard to group
 	if int(shardIndex) >= group.totalShards {
+		t.fecRecvGroupsMux.Unlock()
 		log.Printf("Invalid shard index %d (total: %d)", shardIndex, group.totalShards)
 		return
 	}
@@ -1570,15 +1599,18 @@ func (t *Tunnel) handleFECShard(payload []byte) {
 		group.shardsPresent[shardIndex] = true
 		group.receivedCount++
 	}
+	shouldReconstruct = group.receivedCount >= group.dataShards
+	originalLen = group.originalLen
+	t.fecRecvGroupsMux.Unlock()
 
 	// Try to reconstruct if we have enough shards
-	if group.receivedCount >= group.dataShards {
-		t.reconstructFECGroup(groupID, group)
+	if shouldReconstruct {
+		t.reconstructFECGroup(groupID, group, originalLen)
 	}
 }
 
 // reconstructFECGroup attempts to reconstruct and process a complete FEC group
-func (t *Tunnel) reconstructFECGroup(groupID uint32, group *fecGroup) {
+func (t *Tunnel) reconstructFECGroup(groupID uint32, group *fecGroup, originalLen int) {
 	// Check if we already have all data shards
 	allDataPresent := true
 	for i := 0; i < group.dataShards; i++ {
@@ -1638,6 +1670,18 @@ func (t *Tunnel) reconstructFECGroup(groupID uint32, group *fecGroup) {
 			reconstructedData = append(reconstructedData, group.shards[i]...)
 		}
 	}
+
+	if originalLen <= 0 {
+		log.Printf("FEC group %d missing original length", groupID)
+		t.cleanupFECGroup(groupID)
+		return
+	}
+	if len(reconstructedData) < originalLen {
+		log.Printf("FEC group %d reconstructed data too short (%d < %d)", groupID, len(reconstructedData), originalLen)
+		t.cleanupFECGroup(groupID)
+		return
+	}
+	reconstructedData = reconstructedData[:originalLen]
 
 	// Decrypt the reconstructed data
 	decryptedData, err := t.decryptPacket(reconstructedData)
@@ -1806,7 +1850,7 @@ func (t *Tunnel) keepalive() {
 // handleClientFECShard processes FEC shard from a client (server mode)
 func (t *Tunnel) handleClientFECShard(client *ClientConnection, payload []byte) {
 	// Parse FEC shard header
-	if len(payload) < 9 {
+	if len(payload) < FECShardHeaderSize {
 		log.Printf("Invalid FEC shard from client: too short")
 		return
 	}
@@ -1818,14 +1862,23 @@ func (t *Tunnel) handleClientFECShard(client *ClientConnection, payload []byte) 
 	groupID := uint32(payload[1])<<24 | uint32(payload[2])<<16 | uint32(payload[3])<<8 | uint32(payload[4])
 	shardIndex := uint16(payload[5])<<8 | uint16(payload[6])
 	totalShards := uint16(payload[7])<<8 | uint16(payload[8])
-	shardData := payload[9:]
+	dataLen := uint16(payload[9])<<8 | uint16(payload[10])
+	shardData := payload[11:]
 
 	if int(totalShards) != dataShards+parityShards {
 		log.Printf("Invalid FEC shard from client: totalShards mismatch")
 		return
 	}
 
+	if dataLen == 0 {
+		log.Printf("Invalid FEC shard from client: empty data length")
+		return
+	}
+
 	// Get or create FEC group for this client
+	mismatch := false
+	shouldReconstruct := false
+	originalLen := 0
 	client.fecRecvGroupsMux.Lock()
 	group, exists := client.fecRecvGroups[groupID]
 	if !exists {
@@ -1836,14 +1889,26 @@ func (t *Tunnel) handleClientFECShard(client *ClientConnection, payload []byte) 
 			dataShards:    dataShards,
 			parityShards:  parityShards,
 			totalShards:   int(totalShards),
+			originalLen:   int(dataLen),
 			createdAt:     time.Now(),
 		}
 		client.fecRecvGroups[groupID] = group
 	}
-	client.fecRecvGroupsMux.Unlock()
+	if group.originalLen == 0 {
+		group.originalLen = int(dataLen)
+	} else if group.originalLen != int(dataLen) {
+		delete(client.fecRecvGroups, groupID)
+		mismatch = true
+	}
+	if mismatch {
+		client.fecRecvGroupsMux.Unlock()
+		log.Printf("Invalid FEC shard from client: data length mismatch for group %d", groupID)
+		return
+	}
 
 	// Add shard to group
 	if int(shardIndex) >= group.totalShards {
+		client.fecRecvGroupsMux.Unlock()
 		log.Printf("Invalid shard index %d from client (total: %d)", shardIndex, group.totalShards)
 		return
 	}
@@ -1854,15 +1919,18 @@ func (t *Tunnel) handleClientFECShard(client *ClientConnection, payload []byte) 
 		group.shardsPresent[shardIndex] = true
 		group.receivedCount++
 	}
+	shouldReconstruct = group.receivedCount >= group.dataShards
+	originalLen = group.originalLen
+	client.fecRecvGroupsMux.Unlock()
 
 	// Try to reconstruct if we have enough shards
-	if group.receivedCount >= group.dataShards {
-		t.reconstructClientFECGroup(client, groupID, group)
+	if shouldReconstruct {
+		t.reconstructClientFECGroup(client, groupID, group, originalLen)
 	}
 }
 
 // reconstructClientFECGroup reconstructs FEC group from client (server mode)
-func (t *Tunnel) reconstructClientFECGroup(client *ClientConnection, groupID uint32, group *fecGroup) {
+func (t *Tunnel) reconstructClientFECGroup(client *ClientConnection, groupID uint32, group *fecGroup, originalLen int) {
 	// Check if we have all data shards
 	allDataPresent := true
 	for i := 0; i < group.dataShards; i++ {
@@ -1910,6 +1978,18 @@ func (t *Tunnel) reconstructClientFECGroup(client *ClientConnection, groupID uin
 			reconstructedData = append(reconstructedData, group.shards[i]...)
 		}
 	}
+
+	if originalLen <= 0 {
+		log.Printf("Client FEC group %d missing original length", groupID)
+		t.cleanupClientFECGroup(client, groupID)
+		return
+	}
+	if len(reconstructedData) < originalLen {
+		log.Printf("Client FEC group %d reconstructed data too short (%d < %d)", groupID, len(reconstructedData), originalLen)
+		t.cleanupClientFECGroup(client, groupID)
+		return
+	}
+	reconstructedData = reconstructedData[:originalLen]
 
 	// Decrypt
 	decryptedData, usedCipher, gen, err := t.decryptPacketForServer(reconstructedData)
@@ -2013,6 +2093,10 @@ func (t *Tunnel) sendClientPacketWithFEC(client *ClientConnection, packet []byte
 		return fmt.Errorf("encryption error: %v", err)
 	}
 
+	if len(encryptedPacket) > maxFECDataLen {
+		return fmt.Errorf("encrypted packet too large for FEC header: %d > %d", len(encryptedPacket), maxFECDataLen)
+	}
+
 	// Encode with FEC
 	shards, err := t.fec.Encode(encryptedPacket)
 	if err != nil {
@@ -2025,7 +2109,7 @@ func (t *Tunnel) sendClientPacketWithFEC(client *ClientConnection, packet []byte
 
 	// Send each shard
 	for i, shard := range shards {
-		if err := t.sendClientFECShard(client, groupID, uint16(i), uint16(totalShards), uint8(dataShards), uint8(parityShards), shard); err != nil {
+		if err := t.sendClientFECShard(client, groupID, uint16(i), uint16(totalShards), uint16(len(encryptedPacket)), uint8(dataShards), uint8(parityShards), shard); err != nil {
 			log.Printf("Failed to send FEC shard %d/%d to client: %v", i, totalShards, err)
 		}
 	}
@@ -2034,10 +2118,10 @@ func (t *Tunnel) sendClientPacketWithFEC(client *ClientConnection, packet []byte
 }
 
 // sendClientFECShard sends a single FEC shard to client
-func (t *Tunnel) sendClientFECShard(client *ClientConnection, groupID uint32, shardIndex, totalShards uint16, dataShards, parityShards uint8, data []byte) error {
+func (t *Tunnel) sendClientFECShard(client *ClientConnection, groupID uint32, shardIndex, totalShards, dataLen uint16, dataShards, parityShards uint8, data []byte) error {
 	flags := (dataShards << 4) | (parityShards & 0x0F)
 	
-	shardPacket := make([]byte, 1+1+4+2+2+len(data))
+	shardPacket := make([]byte, 1+FECShardHeaderSize+len(data))
 	shardPacket[0] = PacketTypeFECShard
 	shardPacket[1] = flags
 	shardPacket[2] = byte(groupID >> 24)
@@ -2048,7 +2132,9 @@ func (t *Tunnel) sendClientFECShard(client *ClientConnection, groupID uint32, sh
 	shardPacket[7] = byte(shardIndex)
 	shardPacket[8] = byte(totalShards >> 8)
 	shardPacket[9] = byte(totalShards)
-	copy(shardPacket[10:], data)
+	shardPacket[10] = byte(dataLen >> 8)
+	shardPacket[11] = byte(dataLen)
+	copy(shardPacket[12:], data)
 
 	// Note: The shard data is already encrypted (from sendClientPacketWithFEC).
 	// The shard headers are unencrypted for reassembly - this is intentional.
@@ -3889,4 +3975,3 @@ func (t *Tunnel) sendPeerInfoAndPunch(client *ClientConnection, peerInfo string)
 
 // broadcastPeerInfo is no longer used in on-demand P2P mode
 // Connections are established only when needed via handleP2PRequest
-
