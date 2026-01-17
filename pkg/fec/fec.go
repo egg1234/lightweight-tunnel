@@ -96,10 +96,44 @@ func (f *FEC) Decode(shards [][]byte, shardPresent []bool) ([]byte, error) {
 		return nil, errors.New("not enough shards to reconstruct data")
 	}
 
+	// Determine shard size from first present shard, prefer data shards
+	shardSize := 0
+	for i := 0; i < f.dataShards; i++ {
+		if shardPresent[i] && shards[i] != nil {
+			shardSize = len(shards[i])
+			if shardSize > 0 {
+				break
+			}
+		}
+	}
+	if shardSize == 0 {
+		for i := f.dataShards; i < len(shards); i++ {
+			if shardPresent[i] && shards[i] != nil {
+				shardSize = len(shards[i])
+				if shardSize > 0 {
+					break
+				}
+			}
+		}
+	}
+	if shardSize == 0 {
+		return nil, errors.New("no shard data available")
+	}
+
+	availableParityIndex := -1
+	for i := f.dataShards; i < len(shards); i++ {
+		if shardPresent[i] && shards[i] != nil && len(shards[i]) == shardSize {
+			availableParityIndex = i
+			break
+		}
+	}
+
 	// Simple XOR-based reconstruction for missing data shards
-	shardSize := len(shards[0])
 	for i := 0; i < f.dataShards; i++ {
 		if !shardPresent[i] {
+			if availableParityIndex == -1 {
+				return nil, errors.New("no parity shard available for reconstruction")
+			}
 			// Reconstruct missing data shard using XOR
 			shards[i] = make([]byte, shardSize)
 			for j := 0; j < shardSize; j++ {
@@ -110,9 +144,7 @@ func (f *FEC) Decode(shards [][]byte, shardPresent []bool) ([]byte, error) {
 						val ^= shards[k][j]
 					}
 				}
-				if shardPresent[f.dataShards] {
-					val ^= shards[f.dataShards][j]
-				}
+				val ^= shards[availableParityIndex][j]
 				shards[i][j] = val
 			}
 			shardPresent[i] = true
