@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1538,16 +1539,16 @@ func isLikelyFECShardPacket(packet []byte) bool {
 		return false
 	}
 
-	totalShards := int(payload[7])<<8 | int(payload[8])
+	totalShards := int(binary.BigEndian.Uint16(payload[7:9]))
 	if totalShards != dataShards+parityShards {
 		return false
 	}
-	shardIndex := int(payload[5])<<8 | int(payload[6])
+	shardIndex := int(binary.BigEndian.Uint16(payload[5:7]))
 	if shardIndex >= totalShards {
 		return false
 	}
 
-	dataLen := int(payload[9])<<8 | int(payload[10])
+	dataLen := int(binary.BigEndian.Uint16(payload[9:11]))
 	if dataLen <= 0 || dataLen > maxFECDataLen {
 		return false
 	}
