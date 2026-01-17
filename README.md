@@ -390,6 +390,7 @@ sudo journalctl -u lightweight-tunnel-server -n 50
 ```
 错误：Decryption error (wrong key?)
 解决：确保服务端和客户端使用完全相同的 -k 参数
+说明：FEC 分片头为明文，升级后不会再因 FEC 分片触发该错误；频繁出现仍表示密钥不一致或数据被破坏
 ```
 
 ### 权限问题

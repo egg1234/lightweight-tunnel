@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1296,6 +1297,12 @@ func (t *Tunnel) netReader() {
 		t.lastRecvTime = time.Now()
 		t.lastRecvMux.Unlock()
 
+		// FEC shard headers are unencrypted; handle them before decrypting.
+		if isLikelyFECShardPacket(packet) {
+			t.handleFECShard(packet[1:])
+			continue
+		}
+
 		// Decrypt if cipher is available
 		decryptedPacket, err := t.decryptPacket(packet)
 		if err != nil {
@@ -1514,6 +1521,47 @@ func (t *Tunnel) sendPacketDirect(packet []byte) error {
 	}
 
 	return t.conn.WritePacket(encryptedPacket)
+}
+
+func isLikelyFECShardPacket(packet []byte) bool {
+	if len(packet) < 1+FECShardHeaderSize {
+		return false
+	}
+	if packet[0] != PacketTypeFECShard {
+		return false
+	}
+
+	payload := packet[1:]
+	flags := payload[0]
+	dataShards := int(flags >> 4)
+	parityShards := int(flags & 0x0F)
+	if dataShards == 0 || parityShards == 0 {
+		return false
+	}
+
+	totalShards := int(binary.BigEndian.Uint16(payload[7:9]))
+	if totalShards != dataShards+parityShards {
+		return false
+	}
+	shardIndex := int(binary.BigEndian.Uint16(payload[5:7]))
+	if shardIndex >= totalShards {
+		return false
+	}
+
+	dataLen := int(binary.BigEndian.Uint16(payload[9:11]))
+	if dataLen <= 0 || dataLen > maxFECDataLen {
+		return false
+	}
+	shardDataLen := len(payload) - FECShardHeaderSize
+	if shardDataLen <= 0 {
+		return false
+	}
+	// dataLen should fit within the total capacity of data shards; otherwise the header is likely invalid.
+	if dataLen > shardDataLen*dataShards {
+		return false
+	}
+
+	return true
 }
 
 // handleFECShard processes an incoming FEC shard and attempts reconstruction
@@ -2211,6 +2259,12 @@ func (t *Tunnel) clientNetReader(client *ClientConnection) {
 		client.mu.Lock()
 		client.lastRecvTime = time.Now()
 		client.mu.Unlock()
+
+		// FEC shard headers are unencrypted; handle them before decrypting.
+		if isLikelyFECShardPacket(packet) {
+			t.handleClientFECShard(client, packet[1:])
+			continue
+		}
 
 		// Decrypt if cipher is available (supports previous key during grace)
 		decryptedPacket, usedCipher, gen, err := t.decryptPacketForServer(packet)
